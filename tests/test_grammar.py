@@ -1,7 +1,9 @@
 """Tests for the program grammar."""
 
+import copy
 import json
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -11,12 +13,16 @@ from programs.grammar import (
     SUPPORT,
     GrammarConfig,
     Node,
+    Plate,
     Program,
     Ref,
     Support,
     _connect,
     _reaches_obs,
+    instantiate,
     link_for,
+    n_latents,
+    n_tokens,
     sample_shape,
 )
 
@@ -183,3 +189,95 @@ def test_program_survives_a_json_round_trip():
     for shape in sample_shapes(50):
         text = json.dumps(shape.to_json())
         assert Program.from_json(json.loads(text)) == shape
+
+
+# %% Instantiation
+
+
+def references(program):
+    """Return the wiring of a program: per node, its name, distribution, plate and references."""
+    wiring = []
+    for node in program.nodes:
+        refs = {param: value for param, value in node.params.items() if isinstance(value, Ref)}
+        wiring.append((node.name, node.kind, node.dist, node.plate, refs))
+    return wiring
+
+
+def test_counts_on_a_hand_written_program():
+    program = Program(
+        nodes=[
+            Node("effect", "latent", "Normal", {"loc": 0.0, "scale": 1.0}, None),
+            Node("noise", "latent", "HalfNormal", {"scale": 1.0}, None),
+            Node("school", "latent", "Normal", {"loc": Ref("effect", "identity"), "scale": 1.0}, "schools"),
+            Node("score", "observed", "Normal", {"loc": Ref("school", "identity"), "scale": 2.0}, "schools"),
+            Node("passed", "observed", "Bernoulli", {"probs": Ref("effect", "sigmoid")}, "clubs"),
+        ],
+        plates=[Plate("schools", 8), Plate("clubs", 12)],
+    )
+    assert n_latents(program) == 2 + 8  # two globals, one local repeated 8 times
+    assert n_tokens(program) == 10 + 8 + 12  # the latents, 8 scores, 12 pass/fail values
+
+
+def test_instantiate_fills_id_sizes_and_literals_within_the_caps():
+    cfg = GrammarConfig()
+    for seed, shape in enumerate(sample_shapes()):
+        program = instantiate(shape, random.Random(seed), cfg, f"prog_{seed}")
+        assert program.id == f"prog_{seed}"
+        for plate in program.plates:
+            assert isinstance(plate.size, int)
+            assert cfg.plate_size[0] <= plate.size <= cfg.plate_size[1]
+        for node in program.nodes:
+            for param, value in node.params.items():
+                if not isinstance(value, Ref):
+                    assert value in cfg.literals[param]
+        assert n_latents(program) <= cfg.max_latents
+        assert n_tokens(program) <= cfg.max_tokens
+
+
+def test_instantiate_keeps_the_wiring_and_does_not_change_the_shape():
+    cfg = GrammarConfig()
+    for seed, shape in enumerate(sample_shapes(50)):
+        before = copy.deepcopy(shape)
+        program = instantiate(shape, random.Random(seed), cfg, "p")
+        assert shape == before
+        assert references(program) == references(shape)
+
+
+def test_same_shape_gives_different_sizes_and_literals():
+    cfg = GrammarConfig()
+    shape = sample_shape(random.Random(4), cfg)
+    sizes, literals = set(), set()
+    for seed in range(20):
+        program = instantiate(shape, random.Random(seed), cfg, "p")
+        sizes.add(tuple(plate.size for plate in program.plates))
+        literals.add(json.dumps([node.to_json()["params"] for node in program.nodes]))
+    assert len(sizes) > 1
+    assert len(literals) > 1
+
+
+def test_same_seed_gives_identical_json():
+    cfg = GrammarConfig()
+    texts = []
+    for _ in range(2):
+        rng = random.Random(11)
+        program = instantiate(sample_shape(rng, cfg), rng, cfg, "p")
+        texts.append(json.dumps(program.to_json()))
+    assert texts[0] == texts[1]
+    assert Program.from_json(json.loads(texts[0])) == program
+
+
+def test_instantiate_respects_tighter_caps():
+    # The tightest caps every default shape can still meet: the largest shape has
+    # 4 globals and 2 plates with 2 locals and 2 observations each, at plate size 5.
+    cfg = replace(GrammarConfig(), max_latents=4 + 2 * 2 * 5, max_tokens=4 + 2 * 4 * 5)
+    for seed, shape in enumerate(sample_shapes()):
+        program = instantiate(shape, random.Random(seed), cfg, "p")
+        assert n_latents(program) <= 24
+        assert n_tokens(program) <= 44
+
+
+def test_instantiate_raises_when_the_caps_cannot_be_met():
+    cfg = replace(GrammarConfig(), max_tokens=5)  # the smallest program has 6 tokens
+    shape = sample_shape(random.Random(0), cfg)
+    with pytest.raises(RuntimeError):
+        instantiate(shape, random.Random(0), cfg, "p")

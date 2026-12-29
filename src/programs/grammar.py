@@ -1,5 +1,6 @@
 """Grammar of small hierarchical probabilistic programs"""
 
+import copy
 import random
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -331,3 +332,51 @@ def sample_shape(rng: random.Random, cfg: GrammarConfig, max_tries: int = 1000) 
         if shape is not None and _connect(shape.nodes, rng):
             return shape
     raise RuntimeError(f"no connected shape found in {max_tries} tries; check the GrammarConfig")
+
+# %% Instantiation
+
+
+def _copies(program: Program) -> dict[str | None, int]:
+    """Return how many values a node in each plate stands for, keyed by plate name.
+
+    A node in a plate is repeated once per item of the plate. The key None is for
+    globals, which are not repeated.
+    """
+    copies = {None: 1}
+    for plate in program.plates:
+        copies[plate.name] = plate.size
+    return copies
+
+
+def n_latents(program: Program) -> int:
+    """Return the number of latent values: globals plus locals times their plate size."""
+    copies = _copies(program)
+    return sum(copies[node.plate] for node in program.nodes if node.kind == "latent")
+
+
+def n_tokens(program: Program) -> int:
+    """Return the number of latent values plus the number of observed values."""
+    copies = _copies(program)
+    return sum(copies[node.plate] for node in program.nodes)
+
+
+def instantiate(
+    shape: Program, rng: random.Random, cfg: GrammarConfig, prog_id: str, max_tries: int = 1000
+) -> Program:
+    """Return a copy of `shape` with literal values, plate sizes and id filled in.
+
+    References are kept, so the result has the same shape; `shape` itself is not
+    changed. Plate sizes are redrawn until the program is within both caps.
+    """
+    program = copy.deepcopy(shape)
+    program.id = prog_id
+    for node in program.nodes:
+        for param, value in node.params.items():
+            if not isinstance(value, Ref):
+                node.params[param] = rng.choice(cfg.literals[param])
+    for _ in range(max_tries):
+        for plate in program.plates:
+            plate.size = rng.randint(*cfg.plate_size)
+        if n_latents(program) <= cfg.max_latents and n_tokens(program) <= cfg.max_tokens:
+            return program
+    raise RuntimeError(f"no plate sizes within the caps found in {max_tries} tries; check the GrammarConfig")
