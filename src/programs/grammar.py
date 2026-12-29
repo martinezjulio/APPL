@@ -1,6 +1,7 @@
 """Grammar of small hierarchical probabilistic programs"""
 
-from dataclasses import dataclass, field
+import random
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 # %% Vocabulary and config
@@ -101,3 +102,232 @@ class GrammarConfig:
     p_ref: float = 0.5  # chance a parameter references a latent when one fits
     allow_nested: bool = False  # not implemented yet
     literals: dict = field(default_factory=lambda: dict(LITERALS))
+
+# %% Shape sampling
+
+
+@dataclass
+class Ref:
+    """A parameter value taken from another variable, passed through a link."""
+
+    name: str  # name of the latent it points to
+    link: str  # "identity", "softplus" or "sigmoid"
+
+    def to_json(self) -> dict:
+        """Return this reference in the saved form, {"ref": ..., "link": ...}."""
+        return {"ref": self.name, "link": self.link}
+
+    @classmethod
+    def from_json(cls, data: dict) -> "Ref":
+        """Rebuild a reference from the form `to_json` produces."""
+        return cls(name=data["ref"], link=data["link"])
+
+
+@dataclass
+class Node:
+    """One random variable of a program."""
+
+    name: str  # name of the variable
+    kind: str  # "latent" or "observed"
+    dist: str  # a key of SUPPORT, e.g. "Normal" referring to the distribution
+    params: dict[str, float | Ref | None]  # per parameter: a dictionary whose keys are strings of the param names and the values are each a float, a Ref object,<D-s> or None (indicating literal)
+    plate: str | None  # name of its plate, or None for a global
+
+    def to_json(self) -> dict:
+        """Return this node as plain dicts, strings and numbers, ready for `json.dumps`."""
+        params = {}
+        for param, value in self.params.items():
+            if isinstance(value, Ref):
+                params[param] = value.to_json()
+            else:
+                params[param] = value  # a number, or None
+        return {"name": self.name, "kind": self.kind, "dist": self.dist, "params": params, "plate": self.plate}
+
+    @classmethod
+    def from_json(cls, data: dict) -> "Node":
+        """Rebuild a node from the form `to_json` produces."""
+        params = {}
+        for param, value in data["params"].items():
+            if isinstance(value, dict):
+                params[param] = Ref.from_json(value)
+            else:
+                params[param] = value
+        return cls(data["name"], data["kind"], data["dist"], params, data["plate"])
+
+
+@dataclass
+class Plate:
+    """A group of variables that is repeated `size` times."""
+
+    name: str # name of the plate
+    size: int | None  # None = not chosen yet
+    parent: str | None = None  # hook for nested plates; always None for now
+
+    def to_json(self) -> dict:
+        """Return this plate in the saved form."""
+        return {"name": self.name, "size": self.size, "parent": self.parent}
+
+    @classmethod
+    def from_json(cls, data: dict) -> "Plate":
+        """Rebuild a plate from the form `to_json` produces."""
+        return cls(data["name"], data["size"], data["parent"])
+
+
+@dataclass
+class Program:
+    """A whole program: its variables and its plates.
+
+    A program whose plate sizes and literal values are still None is called a
+    shape. `instantiate` fills those in, together with `id` and `shape_hash`.
+    """
+
+    nodes: list[Node]
+    plates: list[Plate]
+    id: str | None = None
+    shape_hash: str | None = None  # equal for two programs with the same structure
+
+    def to_json(self) -> dict:
+        """Return this program as plain dicts and lists, ready for `json.dumps`."""
+        return {
+            "id": self.id,
+            "nodes": [node.to_json() for node in self.nodes],
+            "plates": [plate.to_json() for plate in self.plates],
+            "shape_hash": self.shape_hash,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict) -> "Program":
+        """Rebuild a program from the form `to_json` produces."""
+        nodes = [Node.from_json(node) for node in data["nodes"]]
+        plates = [Plate.from_json(plate) for plate in data["plates"]]
+        return cls(nodes, plates, data.get("id"), data.get("shape_hash"))
+
+
+def _sample_params(dist: str, in_scope: dict[str, str], rng: random.Random, cfg: GrammarConfig) -> dict:
+    """Choose, for each parameter of `dist`, either a literal slot or a reference.
+
+    `in_scope` maps the name of each latent this node is allowed to reference to
+    that latent's distribution. A literal slot is None: `instantiate` picks its
+    value later. A reference is a `Ref`.
+    """
+    params = {}
+    for param, needed in PARAMS[dist].items():
+        # Latents whose values can be made to fit this parameter, with the link to use.
+        fits = []
+        for name, src_dist in in_scope.items():
+            link = link_for(SUPPORT[src_dist], needed)
+            if link is not None:
+                fits.append((name, link))
+        if fits and rng.random() < cfg.p_ref:
+            name, link = rng.choice(fits)
+            params[param] = Ref(name, link)
+        else:
+            params[param] = None
+    return params
+
+
+def _reaches_obs(nodes: list[Node]) -> set[str]:
+    """Return the names of the latents that some observation depends on.
+
+    The dependence can be direct (the observation references the latent) or go
+    through other latents (the observation references a latent that references it).
+    """
+    # For each node, the names it references.
+    parents = {}
+    for node in nodes:
+        parents[node.name] = [v.name for v in node.params.values() if isinstance(v, Ref)]
+    # Start from the observations and walk backwards along the references.
+    reached = set()
+    todo = [node.name for node in nodes if node.kind == "observed"]
+    while todo:
+        name = todo.pop()
+        for parent in parents.get(name, []):
+            if parent not in reached:
+                reached.add(parent)
+                todo.append(parent)
+    return reached
+
+
+def _try_shape(rng: random.Random, cfg: GrammarConfig) -> Program | None:
+    """Build one candidate shape, or return None if an observation cannot be wired.
+
+    Order: globals first, then for each plate its locals and its observations.
+    Plate sizes and literal values are left as None. The result may still contain
+    a latent that no observation depends on; `_connect` repairs that.
+    """
+    nodes: list[Node] = []
+    plates: list[Plate] = []
+
+    global_dists = {}  # name -> distribution, for every global
+    for i in range(rng.randint(*cfg.n_globals)):
+        dist = rng.choice(cfg.latent_dists)
+        nodes.append(Node(f"g{i}", "latent", dist, _sample_params(dist, {}, rng, cfg), plate=None))
+        global_dists[f"g{i}"] = dist
+
+    for p in range(rng.randint(*cfg.n_plates)):
+        plate = f"p{p}"
+        plates.append(Plate(plate, size=None))
+        in_scope = dict(global_dists)  # grows as this plate's locals are added
+        for i in range(rng.randint(*cfg.n_locals)):
+            dist = rng.choice(cfg.latent_dists)
+            nodes.append(Node(f"z{p}_{i}", "latent", dist, _sample_params(dist, in_scope, rng, cfg), plate))
+            in_scope[f"z{p}_{i}"] = dist
+        for i in range(rng.randint(*cfg.n_obs)):
+            dist = rng.choice(cfg.obs_dists)
+            params = _sample_params(dist, in_scope, rng, cfg)
+            if all(value is None for value in params.values()):
+                # No parameter chose a reference, so force one: wire every
+                # parameter that can be wired, then keep one of them.
+                wired = _sample_params(dist, in_scope, rng, replace(cfg, p_ref=1.0))
+                options = [param for param, value in wired.items() if value is not None]
+                if not options:
+                    return None  # no latent in scope fits this observation
+                param = rng.choice(options)
+                params[param] = wired[param]
+            nodes.append(Node(f"y{p}_{i}", "observed", dist, params, plate))
+    return Program(nodes, plates)
+
+
+# Two different rules
+# - Rule A: every observation references at least one latent. This is about an observation with nothing feeding it. The forced reference inside _try_shape handles it.
+# - Rule B: every latent is depended on by some observation. This is about a latent that nothing uses. _try_shape does nothing about this; _connect handles it.
+
+def _connect(nodes: list[Node], rng: random.Random) -> bool:
+    """Wire each latent that no observation depends on into a later node, in place.
+
+    Such a latent is written into a free literal slot of a later node that is
+    allowed to see it and whose parameter it fits. Latents are handled last to
+    first, so every later latent already reaches an observation by the time an
+    earlier one is wired into it. Returns False if some latent has no usable slot.
+    """
+    for i in reversed(range(len(nodes))):
+        node = nodes[i]
+        if node.kind != "latent" or node.name in _reaches_obs(nodes):
+            continue
+        slots = []  # (later node, parameter name, link) that this latent could fill
+        for later in nodes[i + 1 :]:
+            # Globals reference nothing, and a local is only visible in its own plate.
+            if later.plate is None or node.plate not in (None, later.plate):
+                continue
+            for param, value in later.params.items():
+                link = link_for(SUPPORT[node.dist], PARAMS[later.dist][param])
+                if value is None and link is not None:
+                    slots.append((later, param, link))
+        if not slots:
+            return False
+        later, param, link = rng.choice(slots)
+        later.params[param] = Ref(node.name, link)
+    return True
+
+
+def sample_shape(rng: random.Random, cfg: GrammarConfig, max_tries: int = 1000) -> Program:
+    """Sample a shape in which every latent is depended on by some observation.
+
+    Builds a candidate with `_try_shape` and repairs it with `_connect`, and
+    tries again whenever either step fails.
+    """
+    for _ in range(max_tries):
+        shape = _try_shape(rng, cfg)
+        if shape is not None and _connect(shape.nodes, rng):
+            return shape
+    raise RuntimeError(f"no connected shape found in {max_tries} tries; check the GrammarConfig")
