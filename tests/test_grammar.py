@@ -26,6 +26,7 @@ from programs.grammar import (
     sample_program,
     sample_shape,
     shape_hash,
+    validate,
 )
 
 R, P, U, C, B = Support.REAL, Support.POSITIVE, Support.UNIT, Support.COUNT, Support.BINARY
@@ -394,3 +395,176 @@ def test_hash_changes_when_a_node_moves_to_its_own_plate():
     split.plates.append(Plate("p1", 8))
     split.nodes[3].plate = "p1"
     assert shape_hash(split) != shape_hash(small_program())
+
+
+# %% Validation
+
+# The example program of the experiment brief (section 3.2), as it would be saved.
+BRIEF_EXAMPLE = """
+{
+  "id": "prog_000123",
+  "nodes": [
+    {"name": "mu", "kind": "latent", "dist": "Normal",
+     "params": {"loc": 0.0, "scale": 1.0}, "plate": null},
+    {"name": "sigma", "kind": "latent", "dist": "HalfNormal",
+     "params": {"scale": 1.0}, "plate": null},
+    {"name": "theta", "kind": "latent", "dist": "Normal",
+     "params": {"loc": {"ref": "mu", "link": "identity"}, "scale": {"ref": "sigma", "link": "identity"}},
+     "plate": "p1"},
+    {"name": "y", "kind": "observed", "dist": "Normal",
+     "params": {"loc": {"ref": "theta", "link": "identity"}, "scale": 0.5}, "plate": "p1"}
+  ],
+  "plates": [{"name": "p1", "size": 12, "parent": null}]
+}
+"""
+
+
+def brief_example():
+    """Load the brief's example and store its shape hash, which makes it a valid program."""
+    program = Program.from_json(json.loads(BRIEF_EXAMPLE))
+    program.shape_hash = shape_hash(program)
+    return program
+
+
+def test_brief_example_is_valid():
+    assert validate(brief_example(), GrammarConfig()) == []
+
+
+def test_validate_rejects_a_missing_or_wrong_hash():
+    program = brief_example()
+    right = program.shape_hash
+    program.shape_hash = None
+    assert validate(program, GrammarConfig()) == [f"stored shape hash None does not match {right!r}"]
+    program.shape_hash = "0" * 16
+    assert validate(program, GrammarConfig()) == [f"stored shape hash {'0' * 16!r} does not match {right!r}"]
+
+
+def test_validate_rejects_a_discrete_latent():
+    program = brief_example()
+    program.nodes.insert(0, Node("k", "latent", "Poisson", {"rate": 1.0}, None))
+    assert validate(program, GrammarConfig()) == ["k: Poisson is not allowed for a latent node"]
+
+
+def test_validate_rejects_an_out_of_scope_reference():
+    # theta belongs to plate p1, so an observation in plate p2 may not use it
+    program = brief_example()
+    program.plates.append(Plate("p2", 8))
+    program.nodes.append(Node("y2", "observed", "Normal", {"loc": Ref("theta", "identity"), "scale": 1.0}, "p2"))
+    assert validate(program, GrammarConfig()) == ["y2.loc: references 'theta', a local of another plate"]
+
+
+def test_validate_rejects_an_observation_with_no_reference():
+    program = brief_example()
+    program.nodes[3].params["loc"] = 0.0
+    assert validate(program, GrammarConfig()) == ["y: an observation must reference at least one latent"]
+
+
+def test_validate_rejects_an_unreachable_latent():
+    # with a literal scale, theta no longer uses sigma, so nothing depends on sigma
+    program = brief_example()
+    program.nodes[2].params["scale"] = 1.0
+    program.shape_hash = shape_hash(program)
+    assert validate(program, GrammarConfig()) == ["sigma: no observation depends on this latent"]
+
+
+def test_validate_rejects_a_wrong_link():
+    program = brief_example()
+    program.nodes[2].params["loc"] = Ref("mu", "softplus")
+    assert validate(program, GrammarConfig()) == ["theta.loc: link is 'softplus', expected 'identity'"]
+
+
+def test_loading_a_reference_without_a_link_fails():
+    with pytest.raises(KeyError, match="link"):
+        Ref.from_json({"ref": "mu"})
+
+
+def observation(name, plate):
+    """Return an observation that depends on the global mu of the brief's example."""
+    return Node(name, "observed", "Normal", {"loc": Ref("mu", "identity"), "scale": 1.0}, plate)
+
+
+def plate_too_large(program):
+    program.plates[0].size = 50
+
+
+def nested_plate(program):
+    program.plates[0].parent = "p0"
+
+
+def three_plates(program):
+    program.plates += [Plate("p2", 5), Plate("p3", 5)]
+    program.nodes += [observation("y2", "p2"), observation("y3", "p3")]
+
+
+def five_globals(program):
+    for name in ("a", "b", "c"):
+        program.nodes.insert(0, Node(name, "latent", "Normal", {"loc": 0.0, "scale": 1.0}, None))
+
+
+def three_locals(program):
+    for name in ("t2", "t3"):
+        program.nodes.append(Node(name, "latent", "Normal", {"loc": 0.0, "scale": 1.0}, "p1"))
+
+
+def three_observations(program):
+    program.nodes += [observation("y2", "p1"), observation("y3", "p1")]
+
+
+def observation_outside_a_plate(program):
+    program.nodes.append(observation("y2", None))
+
+
+def duplicate_name(program):
+    program.nodes.append(observation("y", "p1"))
+
+
+def unknown_plate(program):
+    program.nodes[3].plate = "p9"
+
+
+@pytest.mark.parametrize(
+    "edit, expected",
+    [
+        (plate_too_large, ["plate p1: size 50 is not a whole number from 5 to 20"]),
+        (nested_plate, ["plate p1: nested plates are not supported"]),
+        (three_plates, ["plates: found 3, allowed 1 to 2"]),
+        (five_globals, ["global latents: found 5, allowed 1 to 4"]),
+        (three_locals, ["latents in plate p1: found 3, allowed 0 to 2"]),
+        (three_observations, ["observations in plate p1: found 3, allowed 1 to 2"]),
+        (
+            observation_outside_a_plate,
+            [
+                "y2.loc: a global may not reference another variable",
+                "observations outside a plate: found 1, allowed 0 to 0",
+            ],
+        ),
+        (duplicate_name, ["y: name used 2 times"]),
+        (
+            unknown_plate,
+            [
+                "y.loc: references 'theta', a local of another plate",
+                "y: unknown plate 'p9'",
+                "observations in plate p1: found 0, allowed 1 to 2",
+            ],
+        ),
+    ],
+)
+def test_validate_rejects_a_malformed_structure(edit, expected):
+    program = brief_example()
+    edit(program)
+    assert validate(program, GrammarConfig()) == expected
+
+
+@pytest.mark.parametrize(
+    "setting, value, expected",
+    [
+        # the brief's example has 2 + 12 = 14 latent values and 14 + 12 = 26 tokens
+        ("max_latents", 10, "14 latent values, allowed 2 to 10"),
+        ("min_latents", 20, "14 latent values, allowed 20 to 45"),
+        ("max_tokens", 20, "26 tokens, allowed at most 20"),
+    ],
+)
+def test_validate_rejects_a_program_outside_the_caps(setting, value, expected):
+    cfg = replace(GrammarConfig(), **{setting: value})
+    assert validate(brief_example(), cfg) == [expected]
+

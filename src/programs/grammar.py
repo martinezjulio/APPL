@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import random
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
@@ -100,6 +101,7 @@ class GrammarConfig:
     n_locals: tuple[int, int] = (0, 2)  # per plate
     n_obs: tuple[int, int] = (1, 2)  # per plate
     plate_size: tuple[int, int] = (5, 20)
+    min_latents: int = 2  # fewest latent values a program may have
     max_latents: int = 45  # globals + locals x plate size
     max_tokens: int = 256  # latents + observation instances
     p_ref: float = 0.5  # chance a parameter references a latent when one fits
@@ -327,11 +329,18 @@ def sample_shape(rng: random.Random, cfg: GrammarConfig, max_tries: int = 1000) 
     """Sample a shape in which every latent is depended on by some observation.
 
     Builds a candidate with `_try_shape` and repairs it with `_connect`, and
-    tries again whenever either step fails.
+    tries again whenever either step fails. A shape that has fewer than
+    `cfg.min_latents` latent values even at the largest plate size is also rejected.
     """
     for _ in range(max_tries):
         shape = _try_shape(rng, cfg)
-        if shape is not None and _connect(shape.nodes, rng):
+        if shape is None or not _connect(shape.nodes, rng):
+            continue
+        most = 0  # latent values if every plate had the largest size
+        for node in shape.nodes:
+            if node.kind == "latent":
+                most += 1 if node.plate is None else cfg.plate_size[1]
+        if most >= cfg.min_latents:
             return shape
     raise RuntimeError(f"no connected shape found in {max_tries} tries; check the GrammarConfig")
 
@@ -368,7 +377,8 @@ def instantiate(
     """Return a copy of `shape` with literal values, plate sizes, id and shape hash filled in.
 
     References are kept, so the result has the same shape; `shape` itself is not
-    changed. Plate sizes are redrawn until the program is within both caps.
+    changed. Plate sizes are redrawn until the latent count is between
+    `cfg.min_latents` and `cfg.max_latents` and the token count is within its cap.
     """
     program = copy.deepcopy(shape)
     program.id = prog_id
@@ -380,7 +390,8 @@ def instantiate(
     for _ in range(max_tries):
         for plate in program.plates:
             plate.size = rng.randint(*cfg.plate_size)
-        if n_latents(program) <= cfg.max_latents and n_tokens(program) <= cfg.max_tokens:
+        latents_ok = cfg.min_latents <= n_latents(program) <= cfg.max_latents
+        if latents_ok and n_tokens(program) <= cfg.max_tokens:
             return program
     raise RuntimeError(f"no plate sizes within the caps found in {max_tries} tries; check the GrammarConfig")
 
@@ -436,3 +447,99 @@ def shape_hash(program: Program) -> str:
 def sample_program(rng: random.Random, cfg: GrammarConfig, prog_id: str) -> Program:
     """Sample a new shape and instantiate it: the one-call way to get a full program."""
     return instantiate(sample_shape(rng, cfg), rng, cfg, prog_id)
+
+# %% Validation
+
+
+def _check_node(node: Node, earlier: dict[str, Node], cfg: GrammarConfig) -> list[str]:
+    """Return the problems found in one node as readable messages; an empty list means none.
+
+    `earlier` maps names to the nodes listed before this one. A reference may
+    only point to one of those.
+    """
+    allowed = {"latent": cfg.latent_dists, "observed": cfg.obs_dists}
+    if node.kind not in allowed:
+        return [f"{node.name}: unknown kind {node.kind!r}"]
+    if node.dist not in allowed[node.kind]:
+        return [f"{node.name}: {node.dist} is not allowed for a {node.kind} node"]
+    if node.params.keys() != PARAMS[node.dist].keys():
+        return [f"{node.name}: {node.dist} takes {sorted(PARAMS[node.dist])}, got {sorted(node.params)}"]
+
+    problems = []
+    for param, value in node.params.items():
+        needed = PARAMS[node.dist][param]  # the support this parameter must lie in
+        where = f"{node.name}.{param}"
+        if isinstance(value, Ref):
+            source = earlier.get(value.name)
+            if source is None:
+                problems.append(f"{where}: references {value.name!r}, which is not an earlier node")
+            elif source.kind != "latent":
+                problems.append(f"{where}: references {value.name!r}, which is not a latent")
+            elif node.plate is None:
+                problems.append(f"{where}: a global may not reference another variable")
+            elif source.plate not in (None, node.plate):
+                problems.append(f"{where}: references {value.name!r}, a local of another plate")
+            elif link_for(SUPPORT[source.dist], needed) is None:
+                problems.append(f"{where}: a {source.dist} value cannot feed a {needed} parameter")
+            elif value.link != link_for(SUPPORT[source.dist], needed):
+                expected = link_for(SUPPORT[source.dist], needed)
+                problems.append(f"{where}: link is {value.link!r}, expected {expected!r}")
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            problems.append(f"{where}: expected a number or a reference, got {value!r}")
+        elif (needed in (Support.POSITIVE, Support.UNIT) and value <= 0) or (needed is Support.UNIT and value >= 1):
+            problems.append(f"{where}: {value} is not a {needed} value")
+    return problems
+
+
+def validate(program: Program, cfg: GrammarConfig) -> list[str]:
+    """Return the problems found in a finished program as readable messages; an empty list means valid.
+
+    The whole-program checks at the end (size caps, connectivity, stored hash)
+    only run when nothing before them failed, because they need a well-formed program.
+    """
+    problems = []
+    low, high = cfg.plate_size
+    plate_names = [plate.name for plate in program.plates]
+    for plate in program.plates:
+        if isinstance(plate.size, bool) or not isinstance(plate.size, int) or not low <= plate.size <= high:
+            problems.append(f"plate {plate.name}: size {plate.size!r} is not a whole number from {low} to {high}")
+        if plate.parent is not None:
+            problems.append(f"plate {plate.name}: nested plates are not supported")
+    counts = Counter()  # (plate name, kind) -> number of nodes
+    earlier = {}
+    for node in program.nodes:
+        problems.extend(_check_node(node, earlier, cfg))
+        if node.plate is not None and node.plate not in plate_names:
+            problems.append(f"{node.name}: unknown plate {node.plate!r}")
+        if node.kind == "observed" and not any(isinstance(v, Ref) for v in node.params.values()):
+            problems.append(f"{node.name}: an observation must reference at least one latent")
+        counts[(node.plate, node.kind)] += 1
+        earlier[node.name] = node
+    for names in ([node.name for node in program.nodes], plate_names):
+        for name in sorted(set(names)):
+            if names.count(name) > 1:
+                problems.append(f"{name}: name used {names.count(name)} times")
+
+    checks = [("plates", len(program.plates), cfg.n_plates)]
+    checks.append(("global latents", counts[(None, "latent")], cfg.n_globals))
+    checks.append(("observations outside a plate", counts[(None, "observed")], (0, 0)))
+    for name in plate_names:
+        checks.append((f"latents in plate {name}", counts[(name, "latent")], cfg.n_locals))
+        checks.append((f"observations in plate {name}", counts[(name, "observed")], cfg.n_obs))
+    for what, count, (fewest, most) in checks:
+        if not fewest <= count <= most:
+            problems.append(f"{what}: found {count}, allowed {fewest} to {most}")
+    if problems:
+        return problems
+
+    if not cfg.min_latents <= n_latents(program) <= cfg.max_latents:
+        problems.append(f"{n_latents(program)} latent values, allowed {cfg.min_latents} to {cfg.max_latents}")
+    if n_tokens(program) > cfg.max_tokens:
+        problems.append(f"{n_tokens(program)} tokens, allowed at most {cfg.max_tokens}")
+    reached = _reaches_obs(program.nodes)
+    for node in program.nodes:
+        if node.kind == "latent" and node.name not in reached:
+            problems.append(f"{node.name}: no observation depends on this latent")
+    if program.shape_hash != shape_hash(program):
+        problems.append(f"stored shape hash {program.shape_hash!r} does not match {shape_hash(program)!r}")
+    return problems
