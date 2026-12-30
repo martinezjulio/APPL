@@ -3,6 +3,7 @@
 import copy
 import json
 import random
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -19,6 +20,7 @@ from programs.grammar import (
     Support,
     _connect,
     _reaches_obs,
+    _try_shape,
     instantiate,
     link_for,
     n_latents,
@@ -173,13 +175,47 @@ def test_connect_wires_an_unused_latent_into_a_free_slot():
     assert nodes[2].params == {"loc": Ref("mu", "identity"), "scale": Ref("tau", "identity")}
 
 
-def test_connect_fails_when_there_is_no_free_slot():
-    nodes = [
-        Node("mu", "latent", "Normal", {"loc": None, "scale": None}, None),
-        Node("tau", "latent", "HalfNormal", {"scale": None}, None),
-        Node("y", "observed", "Poisson", {"rate": Ref("tau", "identity")}, "p0"),
+def test_connect_prefers_an_empty_slot_to_replacing_a_reference():
+    # mu fits both of y's parameters, but only scale is empty
+    for seed in range(20):
+        nodes = [
+            Node("mu", "latent", "Normal", {"loc": None, "scale": None}, None),
+            Node("tau", "latent", "HalfNormal", {"scale": None}, None),
+            Node("y", "observed", "Normal", {"loc": Ref("tau", "identity"), "scale": None}, "p0"),
+        ]
+        assert _connect(nodes, random.Random(seed)) is True
+        assert nodes[2].params == {"loc": Ref("tau", "identity"), "scale": Ref("mu", "softplus")}
+
+
+def test_connect_replaces_a_reference_when_no_slot_is_empty():
+    # both of y's parameters use tau, so mu can take one of them and tau keeps the other
+    allowed = [
+        {"loc": Ref("mu", "identity"), "scale": Ref("tau", "identity")},
+        {"loc": Ref("tau", "identity"), "scale": Ref("mu", "softplus")},
     ]
-    assert _connect(nodes, random.Random(0)) is False
+    results = []
+    for seed in range(20):
+        nodes = [
+            Node("mu", "latent", "Normal", {"loc": None, "scale": None}, None),
+            Node("tau", "latent", "HalfNormal", {"scale": None}, None),
+            Node("y", "observed", "Normal", {"loc": Ref("tau", "identity"), "scale": Ref("tau", "identity")}, "p0"),
+        ]
+        assert _connect(nodes, random.Random(seed)) is True
+        assert nodes[2].params in allowed
+        results.append(nodes[2].params)
+    assert allowed[0] in results and allowed[1] in results  # the slot is picked at random
+
+
+def test_connect_fails_when_every_replacement_would_cut_off_another_latent():
+    # y has one parameter: giving it to mu would leave tau with nothing depending on it
+    for seed in range(20):
+        nodes = [
+            Node("mu", "latent", "Normal", {"loc": None, "scale": None}, None),
+            Node("tau", "latent", "HalfNormal", {"scale": None}, None),
+            Node("y", "observed", "Poisson", {"rate": Ref("tau", "identity")}, "p0"),
+        ]
+        assert _connect(nodes, random.Random(seed)) is False
+        assert nodes[2].params == {"rate": Ref("tau", "identity")}  # the attempted swap was undone
 
 
 def test_sample_shape_is_reproducible():
@@ -567,4 +603,106 @@ def test_validate_rejects_a_malformed_structure(edit, expected):
 def test_validate_rejects_a_program_outside_the_caps(setting, value, expected):
     cfg = replace(GrammarConfig(), **{setting: value})
     assert validate(brief_example(), cfg) == [expected]
+
+
+# %% End-to-end checks
+
+
+def sample_programs(n=500, seed=0):
+    rng = random.Random(seed)
+    cfg = GrammarConfig()
+    return [sample_program(rng, cfg, f"prog_{i:06d}") for i in range(n)]
+
+
+def test_sampled_programs_are_all_valid():
+    cfg = GrammarConfig()
+    for program in sample_programs():
+        assert validate(program, cfg) == [], program.id
+
+
+def test_sampled_programs_span_the_allowed_sizes():
+    cfg = GrammarConfig()
+    programs = sample_programs()
+    latents = [n_latents(program) for program in programs]
+    tokens = [n_tokens(program) for program in programs]
+    # both ends of the latent range are reached, so neither limit is cutting off too much
+    assert min(latents) == cfg.min_latents == 2
+    assert max(latents) == cfg.max_latents == 45
+    # at most 45 latent values plus 2 plates x 2 observations x 20 items = 125 tokens
+    assert max(tokens) <= 125 < cfg.max_tokens
+
+
+def test_same_seed_gives_the_same_programs():
+    first = [program.to_json() for program in sample_programs(n=50, seed=7)]
+    again = [program.to_json() for program in sample_programs(n=50, seed=7)]
+    other = [program.to_json() for program in sample_programs(n=50, seed=8)]
+    assert first == again
+    assert first != other
+
+
+def test_min_latents_holds_when_plates_are_small():
+    # with plates of 1 to 3 items, some shapes reach 4 latent values only at some sizes,
+    # so the plate sizes have to be redrawn until they do
+    cfg = replace(GrammarConfig(), plate_size=(1, 3), min_latents=4)
+    rng = random.Random(0)
+    latents = [n_latents(sample_program(rng, cfg, f"prog_{i:06d}")) for i in range(500)]
+    assert min(latents) == 4
+
+
+def print_shares(title, counts):
+    """Print each entry of a Counter with its share of the total."""
+    total = sum(counts.values())
+    print(f"\n{title}")
+    for key in sorted(counts):
+        print(f"  {key!s:<12} {counts[key]:>6}  {100 * counts[key] / total:5.1f}%")
+
+
+def test_diversity_report():
+    """Print what the grammar produces. Run with: pytest -s -k diversity"""
+    cfg = GrammarConfig()
+    programs = sample_programs(n=2000)
+
+    outcomes = Counter()  # what happens to each attempt at a shape
+    rng = random.Random(0)
+    for _ in range(5000):
+        shape = _try_shape(rng, cfg)
+        if shape is None:
+            outcomes["no reference"] += 1
+        elif not _connect(shape.nodes, rng):
+            outcomes["unrepairable"] += 1
+        elif len(latent_names(shape)) == 1 and shape.nodes[0].plate is None:
+            outcomes["one latent"] += 1
+        else:
+            outcomes["kept"] += 1
+
+    variables = Counter()  # number of latent variables -> programs
+    shapes_by_size = {}  # number of latent variables -> distinct shape hashes
+    latent_dists = Counter()
+    obs_dists = Counter()
+    slots = Counter()  # literal or reference, over every parameter
+    for program in programs:
+        size = sum(node.kind == "latent" for node in program.nodes)
+        variables[size] += 1
+        shapes_by_size.setdefault(size, set()).add(program.shape_hash)
+        for node in program.nodes:
+            (latent_dists if node.kind == "latent" else obs_dists)[node.dist] += 1
+            for value in node.params.values():
+                slots["reference" if isinstance(value, Ref) else "literal"] += 1
+    distinct = len({program.shape_hash for program in programs})
+
+    print(f"\n{distinct} distinct shapes among {len(programs)} programs")
+    print_shares("shape attempts (5,000)", outcomes)
+    print_shares("latent variables per program", variables)
+    print("\ndistinct shapes by number of latent variables")
+    for size in sorted(shapes_by_size):
+        print(f"  {size!s:<12} {len(shapes_by_size[size]):>6}  of {variables[size]} programs")
+    print_shares("latent distributions", latent_dists)
+    print_shares("observation distributions", obs_dists)
+    print_shares("parameters", slots)
+
+    # the splits need 100 test programs with at least 60 distinct shapes, plus about
+    # 1,000 training programs whose shapes are not in the test set
+    assert distinct >= 1800
+    assert set(latent_dists) == set(cfg.latent_dists)
+    assert set(obs_dists) == set(cfg.obs_dists)
 

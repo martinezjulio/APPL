@@ -300,28 +300,48 @@ def _try_shape(rng: random.Random, cfg: GrammarConfig) -> Program | None:
 def _connect(nodes: list[Node], rng: random.Random) -> bool:
     """Wire each latent that no observation depends on into a later node, in place.
 
-    Such a latent is written into a free literal slot of a later node that is
-    allowed to see it and whose parameter it fits. Latents are handled last to
+    Such a latent is written into a slot of a later node that is allowed to see
+    it and whose parameter it fits. An empty slot is used when there is one.
+    Otherwise the latent replaces a reference that is already there, provided
+    every latent that was connected stays connected. Latents are handled last to
     first, so every later latent already reaches an observation by the time an
-    earlier one is wired into it. Returns False if some latent has no usable slot.
+    earlier one is wired into it. Returns False if some latent cannot be connected.
     """
     for i in reversed(range(len(nodes))):
         node = nodes[i]
-        if node.kind != "latent" or node.name in _reaches_obs(nodes):
+        reached = _reaches_obs(nodes)
+        if node.kind != "latent" or node.name in reached:
             continue
-        slots = []  # (later node, parameter name, link) that this latent could fill
+        empty = []  # (later node, parameter name, link): slots with nothing in them yet
+        taken = []  # the same, for slots that already hold a reference
         for later in nodes[i + 1 :]:
             # Globals reference nothing, and a local is only visible in its own plate.
             if later.plate is None or node.plate not in (None, later.plate):
                 continue
             for param, value in later.params.items():
                 link = link_for(SUPPORT[node.dist], PARAMS[later.dist][param])
-                if value is None and link is not None:
-                    slots.append((later, param, link))
-        if not slots:
+                if link is None:
+                    continue
+                if value is None:
+                    empty.append((later, param, link))
+                else:
+                    taken.append((later, param, link))
+        if empty:
+            later, param, link = rng.choice(empty)
+            later.params[param] = Ref(node.name, link)
+            continue
+        rng.shuffle(taken)
+        connected = False
+        for later, param, link in taken:
+            previous = later.params[param]
+            later.params[param] = Ref(node.name, link)
+            # keep the swap only if this latent is now reached and no other latent was cut off
+            if _reaches_obs(nodes) >= reached | {node.name}:
+                connected = True
+                break
+            later.params[param] = previous
+        if not connected:
             return False
-        later, param, link = rng.choice(slots)
-        later.params[param] = Ref(node.name, link)
     return True
 
 
