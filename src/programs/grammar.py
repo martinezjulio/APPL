@@ -1,6 +1,8 @@
 """Grammar of small hierarchical probabilistic programs"""
 
 import copy
+import hashlib
+import json
 import random
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -363,13 +365,14 @@ def n_tokens(program: Program) -> int:
 def instantiate(
     shape: Program, rng: random.Random, cfg: GrammarConfig, prog_id: str, max_tries: int = 1000
 ) -> Program:
-    """Return a copy of `shape` with literal values, plate sizes and id filled in.
+    """Return a copy of `shape` with literal values, plate sizes, id and shape hash filled in.
 
     References are kept, so the result has the same shape; `shape` itself is not
     changed. Plate sizes are redrawn until the program is within both caps.
     """
     program = copy.deepcopy(shape)
     program.id = prog_id
+    program.shape_hash = shape_hash(program)
     for node in program.nodes:
         for param, value in node.params.items():
             if not isinstance(value, Ref):
@@ -380,3 +383,56 @@ def instantiate(
         if n_latents(program) <= cfg.max_latents and n_tokens(program) <= cfg.max_tokens:
             return program
     raise RuntimeError(f"no plate sizes within the caps found in {max_tries} tries; check the GrammarConfig")
+
+# %% Shape hash
+
+
+def _digest(value) -> str:
+    """Return a short fingerprint of a JSON-serializable value, the same in every run."""
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()[:16]
+
+
+def shape_hash(program: Program) -> str:
+    """Return a fingerprint of the program's structure.
+
+    Two programs that differ only in names, order of nodes or plates, plate
+    sizes, literal values or id always get the same hash. Each node gets a
+    "colour" describing it without its name; the colours are then refined by
+    repeatedly mixing in the colours of the nodes it is wired to and shares a
+    plate with. The hash is the fingerprint of all final colours.
+    """
+    # Start: a colour from the node alone (kind, distribution, global or not, and
+    # for each parameter whether it is a literal or which link its reference uses).
+    colour = {}
+    for node in program.nodes:
+        slots = []
+        for param, value in node.params.items():
+            slots.append([param, value.link if isinstance(value, Ref) else "literal"])
+        colour[node.name] = _digest([node.kind, node.dist, node.plate is None, sorted(slots)])
+
+    # Refine once per node, which is enough for colours to travel across the graph.
+    for _ in range(len(program.nodes)):
+        plate_colour = {None: "global"}
+        for plate in program.plates:
+            members = [colour[node.name] for node in program.nodes if node.plate == plate.name]
+            plate_colour[plate.name] = _digest(sorted(members))
+        parents = {node.name: [] for node in program.nodes}  # what each node references
+        children = {node.name: [] for node in program.nodes}  # what references each node
+        for node in program.nodes:
+            for param, value in node.params.items():
+                if isinstance(value, Ref):
+                    parents[node.name].append([param, colour[value.name]])
+                    children[value.name].append([param, colour[node.name]])
+        new_colour = {}
+        for node in program.nodes:
+            name = node.name
+            parts = [colour[name], sorted(parents[name]), sorted(children[name]), plate_colour[node.plate]]
+            new_colour[name] = _digest(parts)
+        colour = new_colour
+
+    return _digest(sorted(colour.values()))
+
+
+def sample_program(rng: random.Random, cfg: GrammarConfig, prog_id: str) -> Program:
+    """Sample a new shape and instantiate it: the one-call way to get a full program."""
+    return instantiate(sample_shape(rng, cfg), rng, cfg, prog_id)
