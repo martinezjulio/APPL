@@ -39,14 +39,14 @@ def _param_values(node: Node, values: dict) -> dict:
     """Return the parameters of `node` as numbers or arrays, ready to pass to its distribution.
 
     `values` maps the name of each variable sampled so far to its value. A literal
-    is used as it is; a reference becomes the referenced variable's value passed
-    through the reference's link.
+    is used as it is; a reference becomes floor + link(value of the referenced
+    variable), so the parameter is never below the reference's floor.
     """
     params = {}
     for param, value in node.params.items():
         if isinstance(value, Ref):
             link = LINKS[value.link]
-            params[param] = link(values[value.name])
+            params[param] = value.floor + link(values[value.name])
         else:
             params[param] = value
     return params

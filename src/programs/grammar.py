@@ -55,33 +55,55 @@ SUPPORT = {
     Dist.BERNOULLI: Support.BINARY,
 }
 
-# Parameter names (NumPyro keywords) and the support each parameter must lie in.
+class Param(StrEnum):
+    """The parameter names of the distributions. Each value is NumPyro's keyword for it."""
+
+    LOC = "loc"
+    SCALE = "scale"
+    CONCENTRATION = "concentration"
+    CONCENTRATION1 = "concentration1"
+    CONCENTRATION0 = "concentration0"
+    RATE = "rate"
+    PROBS = "probs"
+
+
+# The parameters of each distribution and the support each parameter must lie in.
 PARAMS = {
-    Dist.NORMAL: {"loc": Support.REAL, "scale": Support.POSITIVE},
-    Dist.HALF_NORMAL: {"scale": Support.POSITIVE},
-    Dist.BETA: {"concentration1": Support.POSITIVE, "concentration0": Support.POSITIVE},
-    Dist.GAMMA: {"concentration": Support.POSITIVE, "rate": Support.POSITIVE},
-    Dist.EXPONENTIAL: {"rate": Support.POSITIVE},
-    Dist.POISSON: {"rate": Support.POSITIVE},
-    Dist.BERNOULLI: {"probs": Support.UNIT},
+    Dist.NORMAL: {Param.LOC: Support.REAL, Param.SCALE: Support.POSITIVE},
+    Dist.HALF_NORMAL: {Param.SCALE: Support.POSITIVE},
+    Dist.BETA: {Param.CONCENTRATION1: Support.POSITIVE, Param.CONCENTRATION0: Support.POSITIVE},
+    Dist.GAMMA: {Param.CONCENTRATION: Support.POSITIVE, Param.RATE: Support.POSITIVE},
+    Dist.EXPONENTIAL: {Param.RATE: Support.POSITIVE},
+    Dist.POISSON: {Param.RATE: Support.POSITIVE},
+    Dist.BERNOULLI: {Param.PROBS: Support.UNIT},
 }
 
 # Values a parameter may take when it is a literal rather than a reference.
 # Each tuple is a discrete menu: one value is picked at random, not a range.
 LITERALS = {
-    "loc": (-1.0, 0.0, 1.0),
-    "scale": (0.5, 1.0, 2.0),
-    "concentration": (2.0, 3.0, 5.0),
-    "concentration1": (2.0, 3.0, 5.0),
-    "concentration0": (2.0, 3.0, 5.0),
-    "rate": (0.5, 1.0, 2.0),
-    "probs": (0.2, 0.5, 0.8),
+    Param.LOC: (-1.0, 0.0, 1.0),
+    Param.SCALE: (0.5, 1.0, 2.0),
+    Param.CONCENTRATION: (2.0, 3.0, 5.0),
+    Param.CONCENTRATION1: (2.0, 3.0, 5.0),
+    Param.CONCENTRATION0: (2.0, 3.0, 5.0),
+    Param.RATE: (0.5, 1.0, 2.0),
+    Param.PROBS: (0.2, 0.5, 0.8),
 }
 
-# How a value with one support is made to fit a parameter that needs another,
-# keyed by (source support, target support). Pairs not listed cannot be wired:
-# count and binary values never feed a parameter, and positive -> unit is left
-# out because sigmoid would squash it into (0.5, 1).
+# The least value a parameter may take when it is a reference: the reference computes
+# floor + link(value). A concentration below 1 piles a Gamma or Beta up against 0, and a
+# rate near 0 gives enormous values. A floor of 0 means no floor.
+FLOORS = {
+    Param.LOC: 0.0,
+    Param.SCALE: 0.1,
+    Param.CONCENTRATION: 1.0,
+    Param.CONCENTRATION1: 1.0,
+    Param.CONCENTRATION0: 1.0,
+    Param.RATE: 0.1,
+    Param.PROBS: 0.0,
+}
+
+
 class Link(StrEnum):
     """The transform a referenced value goes through before it is used as a parameter."""
 
@@ -90,6 +112,10 @@ class Link(StrEnum):
     SIGMOID = "sigmoid"  # 1 / (1 + exp(-x)): any real number -> a number between 0 and 1
 
 
+# How a value with one support is made to fit a parameter that needs another,
+# keyed by (source support, target support). Pairs not listed cannot be wired:
+# count and binary values never feed a parameter, and positive -> unit is left
+# out because sigmoid would squash it into (0.5, 1).
 _LINKS = {
     (Support.REAL, Support.REAL): Link.IDENTITY,
     (Support.POSITIVE, Support.REAL): Link.IDENTITY,
@@ -128,25 +154,27 @@ class GrammarConfig:
     p_ref: float = 0.5  # chance a parameter references a latent when one fits
     allow_nested: bool = False  # not implemented yet
     literals: dict = field(default_factory=lambda: dict(LITERALS))
+    floors: dict = field(default_factory=lambda: dict(FLOORS))
 
 # %% Shape sampling
 
 
 @dataclass
 class Ref:
-    """A parameter value taken from another variable, passed through a link."""
+    """A parameter value taken from another variable: floor + link(value of that variable)."""
 
     name: str  # name of the latent it points to
     link: str  # a Link name: "identity", "softplus" or "sigmoid"
+    floor: float | None = None  # added after the link, so the parameter is never below it; None = not chosen yet
 
     def to_json(self) -> dict:
-        """Return this reference in the saved form, {"ref": ..., "link": ...}."""
-        return {"ref": self.name, "link": self.link}
+        """Return this reference in the saved form, {"ref": ..., "link": ..., "floor": ...}."""
+        return {"ref": self.name, "link": self.link, "floor": self.floor}
 
     @classmethod
     def from_json(cls, data: dict) -> "Ref":
         """Rebuild a reference from the form `to_json` produces."""
-        return cls(name=data["ref"], link=data["link"])
+        return cls(name=data["ref"], link=data["link"], floor=data["floor"])
 
 
 @dataclass
@@ -415,7 +443,7 @@ def n_tokens(program: Program) -> int:
 def instantiate(
     shape: Program, rng: random.Random, cfg: GrammarConfig, prog_id: str, max_tries: int = 1000
 ) -> Program:
-    """Return a copy of `shape` with literal values, plate sizes, id and shape hash filled in.
+    """Return a copy of `shape` with literal values, reference floors, plate sizes, id and shape hash filled in.
 
     References are kept, so the result has the same shape; `shape` itself is not
     changed. Plate sizes are redrawn until the latent count is between
@@ -426,7 +454,9 @@ def instantiate(
     program.shape_hash = shape_hash(program)
     for node in program.nodes:
         for param, value in node.params.items():
-            if not isinstance(value, Ref):
+            if isinstance(value, Ref):
+                value.floor = cfg.floors[param]
+            else:
                 node.params[param] = rng.choice(cfg.literals[param])
     for _ in range(max_tries):
         for plate in program.plates:
@@ -504,7 +534,8 @@ def _check_node(node: Node, earlier: dict[str, Node], cfg: GrammarConfig) -> lis
     if node.dist not in allowed[node.kind]:
         return [f"{node.name}: {node.dist} is not allowed for a {node.kind} node"]
     if node.params.keys() != PARAMS[node.dist].keys():
-        return [f"{node.name}: {node.dist} takes {sorted(PARAMS[node.dist])}, got {sorted(node.params)}"]
+        expected = sorted(str(param) for param in PARAMS[node.dist])
+        return [f"{node.name}: {node.dist} takes {expected}, got {sorted(str(param) for param in node.params)}"]
 
     problems = []
     for param, value in node.params.items():
@@ -525,6 +556,11 @@ def _check_node(node: Node, earlier: dict[str, Node], cfg: GrammarConfig) -> lis
             elif value.link != link_for(SUPPORT[source.dist], needed):
                 expected = link_for(SUPPORT[source.dist], needed)
                 problems.append(f"{where}: link is '{value.link}', expected '{expected}'")
+            least = cfg.floors[param]  # the floor a reference to this parameter must have
+            if isinstance(value.floor, bool) or not isinstance(value.floor, (int, float)):
+                problems.append(f"{where}: floor {value.floor!r} is not a number")
+            elif value.floor < least:
+                problems.append(f"{where}: floor {value.floor} is below the required {least}")
         elif isinstance(value, bool) or not isinstance(value, (int, float)):
             problems.append(f"{where}: expected a number or a reference, got {value!r}")
         elif (needed in (Support.POSITIVE, Support.UNIT) and value <= 0) or (needed is Support.UNIT and value >= 1):

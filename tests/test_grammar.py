@@ -9,11 +9,13 @@ from dataclasses import replace
 import pytest
 
 from programs.grammar import (
+    FLOORS,
     LITERALS,
     PARAMS,
     SUPPORT,
     GrammarConfig,
     Node,
+    Param,
     Plate,
     Program,
     Ref,
@@ -72,6 +74,14 @@ def test_default_config_is_milestone_1():
     assert set(cfg.latent_dists) | set(cfg.obs_dists) <= SUPPORT.keys()
     assert all(SUPPORT[d] not in (C, B) for d in cfg.latent_dists)
     assert set(cfg.obs_dists) - set(cfg.latent_dists) == {"Poisson", "Bernoulli"}
+
+
+def test_floors_cover_every_parameter():
+    assert set(FLOORS) == set(LITERALS) == set(Param)
+    # a concentration below 1 or a rate near 0 is what the floors are there to prevent
+    assert FLOORS["concentration"] == FLOORS["concentration1"] == FLOORS["concentration0"] == 1.0
+    assert FLOORS["rate"] == FLOORS["scale"] == 0.1
+    assert FLOORS["loc"] == FLOORS["probs"] == 0.0
 
 
 # %% Shape sampling
@@ -230,14 +240,37 @@ def test_program_survives_a_json_round_trip():
         assert Program.from_json(json.loads(text)) == shape
 
 
+def parameter_references(program):
+    """Return every reference of a program as a (parameter name, Ref) pair."""
+    pairs = []
+    for node in program.nodes:
+        for param, value in node.params.items():
+            if isinstance(value, Ref):
+                pairs.append((param, value))
+    return pairs
+
+
+def test_shape_leaves_floors_unset():
+    for shape in sample_shapes(50):
+        for param, ref in parameter_references(shape):
+            assert ref.floor is None
+
+
 # %% Instantiation
 
 
 def references(program):
-    """Return the wiring of a program: per node, its name, distribution, plate and references."""
+    """Return the wiring of a program: per node, its name, distribution, plate and references.
+
+    A reference is given as (name, link). Its floor is left out: that is a number
+    filled in by `instantiate`, not part of the wiring.
+    """
     wiring = []
     for node in program.nodes:
-        refs = {param: value for param, value in node.params.items() if isinstance(value, Ref)}
+        refs = {}
+        for param, value in node.params.items():
+            if isinstance(value, Ref):
+                refs[param] = (value.name, value.link)
         wiring.append((node.name, node.kind, node.dist, node.plate, refs))
     return wiring
 
@@ -320,6 +353,35 @@ def test_instantiate_raises_when_the_caps_cannot_be_met():
     shape = sample_shape(random.Random(0), cfg)
     with pytest.raises(RuntimeError):
         instantiate(shape, random.Random(0), cfg, "p")
+
+
+def test_instantiate_gives_each_reference_the_floor_of_its_parameter():
+    cfg = GrammarConfig()
+    seen = set()
+    for seed, shape in enumerate(sample_shapes(100)):
+        program = instantiate(shape, random.Random(seed), cfg, "p")
+        for param, ref in parameter_references(program):
+            assert ref.floor == FLOORS[param], (param, ref)
+            seen.add(str(param))
+    assert seen == {str(param) for param in Param}  # every parameter was referenced at least once
+
+
+def test_floors_follow_the_config():
+    cfg = replace(GrammarConfig(), floors={**FLOORS, Param.RATE: 0.5})
+    floors = set()
+    for seed, shape in enumerate(sample_shapes(50)):
+        program = instantiate(shape, random.Random(seed), cfg, "p")
+        floors |= {ref.floor for param, ref in parameter_references(program) if param == "rate"}
+    assert floors == {0.5}
+
+
+def test_instantiate_fails_when_a_parameter_has_no_floor():
+    floors = dict(FLOORS)
+    del floors[Param.SCALE]
+    cfg = replace(GrammarConfig(), floors=floors)
+    with pytest.raises(KeyError, match="scale"):
+        for seed, shape in enumerate(sample_shapes(50)):
+            instantiate(shape, random.Random(seed), cfg, "p")
 
 
 # %% Shape hash
@@ -433,6 +495,14 @@ def test_hash_changes_when_a_node_moves_to_its_own_plate():
     assert shape_hash(split) != shape_hash(small_program())
 
 
+def test_hash_ignores_floors():
+    raised = small_program()
+    for param, ref in parameter_references(raised):
+        ref.floor = 7.0
+    assert parameter_references(raised)  # the program does have references
+    assert shape_hash(raised) == shape_hash(small_program())
+
+
 # %% Validation
 
 # The example program of the experiment brief (section 3.2), as it would be saved.
@@ -445,10 +515,11 @@ BRIEF_EXAMPLE = """
     {"name": "sigma", "kind": "latent", "dist": "HalfNormal",
      "params": {"scale": 1.0}, "plate": null},
     {"name": "theta", "kind": "latent", "dist": "Normal",
-     "params": {"loc": {"ref": "mu", "link": "identity"}, "scale": {"ref": "sigma", "link": "identity"}},
+     "params": {"loc": {"ref": "mu", "link": "identity", "floor": 0.0},
+                "scale": {"ref": "sigma", "link": "identity", "floor": 0.1}},
      "plate": "p1"},
     {"name": "y", "kind": "observed", "dist": "Normal",
-     "params": {"loc": {"ref": "theta", "link": "identity"}, "scale": 0.5}, "plate": "p1"}
+     "params": {"loc": {"ref": "theta", "link": "identity", "floor": 0.0}, "scale": 0.5}, "plate": "p1"}
   ],
   "plates": [{"name": "p1", "size": 12, "parent": null}]
 }
@@ -485,7 +556,7 @@ def test_validate_rejects_an_out_of_scope_reference():
     # theta belongs to plate p1, so an observation in plate p2 may not use it
     program = brief_example()
     program.plates.append(Plate("p2", 8))
-    program.nodes.append(Node("y2", "observed", "Normal", {"loc": Ref("theta", "identity"), "scale": 1.0}, "p2"))
+    program.nodes.append(Node("y2", "observed", "Normal", {"loc": Ref("theta", "identity", 0.0), "scale": 1.0}, "p2"))
     assert validate(program, GrammarConfig()) == ["y2.loc: references 'theta', a local of another plate"]
 
 
@@ -505,18 +576,44 @@ def test_validate_rejects_an_unreachable_latent():
 
 def test_validate_rejects_a_wrong_link():
     program = brief_example()
-    program.nodes[2].params["loc"] = Ref("mu", "softplus")
+    program.nodes[2].params["loc"] = Ref("mu", "softplus", 0.0)
     assert validate(program, GrammarConfig()) == ["theta.loc: link is 'softplus', expected 'identity'"]
 
 
-def test_loading_a_reference_without_a_link_fails():
-    with pytest.raises(KeyError, match="link"):
-        Ref.from_json({"ref": "mu"})
+def test_reference_is_saved_with_its_link_and_floor():
+    ref = Ref("g0", "softplus", 1.0)
+    assert ref.to_json() == {"ref": "g0", "link": "softplus", "floor": 1.0}
+    assert Ref.from_json(ref.to_json()) == ref
+
+
+@pytest.mark.parametrize("missing", ["link", "floor"])
+def test_loading_a_reference_without_its_link_or_floor_fails(missing):
+    saved = {"ref": "mu", "link": "identity", "floor": 0.0}
+    del saved[missing]
+    with pytest.raises(KeyError, match=missing):
+        Ref.from_json(saved)
+
+
+@pytest.mark.parametrize(
+    "floor, expected",
+    [
+        (0.1, []),  # exactly the floor required for a scale
+        (0.5, []),  # higher is allowed
+        (None, ["theta.scale: floor None is not a number"]),
+        (0.05, ["theta.scale: floor 0.05 is below the required 0.1"]),
+        ("0.1", ["theta.scale: floor '0.1' is not a number"]),
+        (True, ["theta.scale: floor True is not a number"]),
+    ],
+)
+def test_validate_checks_the_floor_of_a_reference(floor, expected):
+    program = brief_example()
+    program.nodes[2].params["scale"].floor = floor
+    assert validate(program, GrammarConfig()) == expected
 
 
 def observation(name, plate):
     """Return an observation that depends on the global mu of the brief's example."""
-    return Node(name, "observed", "Normal", {"loc": Ref("mu", "identity"), "scale": 1.0}, plate)
+    return Node(name, "observed", "Normal", {"loc": Ref("mu", "identity", 0.0), "scale": 1.0}, plate)
 
 
 def plate_too_large(program):
