@@ -3,6 +3,7 @@
 import jax
 import numpyro
 import numpyro.distributions as dist
+from numpyro.infer import Predictive
 
 from programs.grammar import Dist, Link, Node, Program, Ref
 
@@ -80,3 +81,13 @@ def compile_program(program: Program):
 
     return model
 
+
+
+def forward_sample(program: Program, key, n: int) -> dict:
+    """Draw n samples from the program's prior predictive.
+
+    Each sample draws every latent from its prior, then every observation given those latents.
+    Returns name -> array, for latents and observations, where the first axis has length n.
+    """
+    predictive = Predictive(compile_program(program), num_samples=n)
+    return predictive(key)
