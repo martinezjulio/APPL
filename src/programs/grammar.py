@@ -21,6 +21,18 @@ class Support(StrEnum):
     BINARY = "binary"  # 0 or 1
 
 
+class Dist(StrEnum):
+    """The distributions a variable can have. Each value is the name written in saved programs."""
+
+    NORMAL = "Normal"
+    HALF_NORMAL = "HalfNormal"
+    BETA = "Beta"
+    GAMMA = "Gamma"
+    EXPONENTIAL = "Exponential"
+    POISSON = "Poisson"
+    BERNOULLI = "Bernoulli"
+
+
 # The grammar decides whether variable A can feed a parameter of variable B by
 # comparing two labels: the one SUPPORT gives for A's distribution, and the one
 # PARAMS gives for that parameter. For example:
@@ -32,25 +44,26 @@ class Support(StrEnum):
 #   Normal variable needs a transform first.
 
 # Support of the values each distribution produces.
+# A Dist member equals its name, so SUPPORT["Normal"] and SUPPORT[Dist.NORMAL] are the same entry.
 SUPPORT = {
-    "Normal": Support.REAL,
-    "HalfNormal": Support.POSITIVE,
-    "Beta": Support.UNIT,
-    "Gamma": Support.POSITIVE,
-    "Exponential": Support.POSITIVE,
-    "Poisson": Support.COUNT,
-    "Bernoulli": Support.BINARY,
+    Dist.NORMAL: Support.REAL,
+    Dist.HALF_NORMAL: Support.POSITIVE,
+    Dist.BETA: Support.UNIT,
+    Dist.GAMMA: Support.POSITIVE,
+    Dist.EXPONENTIAL: Support.POSITIVE,
+    Dist.POISSON: Support.COUNT,
+    Dist.BERNOULLI: Support.BINARY,
 }
 
 # Parameter names (NumPyro keywords) and the support each parameter must lie in.
 PARAMS = {
-    "Normal": {"loc": Support.REAL, "scale": Support.POSITIVE},
-    "HalfNormal": {"scale": Support.POSITIVE},
-    "Beta": {"concentration1": Support.POSITIVE, "concentration0": Support.POSITIVE},
-    "Gamma": {"concentration": Support.POSITIVE, "rate": Support.POSITIVE},
-    "Exponential": {"rate": Support.POSITIVE},
-    "Poisson": {"rate": Support.POSITIVE},
-    "Bernoulli": {"probs": Support.UNIT},
+    Dist.NORMAL: {"loc": Support.REAL, "scale": Support.POSITIVE},
+    Dist.HALF_NORMAL: {"scale": Support.POSITIVE},
+    Dist.BETA: {"concentration1": Support.POSITIVE, "concentration0": Support.POSITIVE},
+    Dist.GAMMA: {"concentration": Support.POSITIVE, "rate": Support.POSITIVE},
+    Dist.EXPONENTIAL: {"rate": Support.POSITIVE},
+    Dist.POISSON: {"rate": Support.POSITIVE},
+    Dist.BERNOULLI: {"probs": Support.UNIT},
 }
 
 # Values a parameter may take when it is a literal rather than a reference.
@@ -69,19 +82,27 @@ LITERALS = {
 # keyed by (source support, target support). Pairs not listed cannot be wired:
 # count and binary values never feed a parameter, and positive -> unit is left
 # out because sigmoid would squash it into (0.5, 1).
+class Link(StrEnum):
+    """The transform a referenced value goes through before it is used as a parameter."""
+
+    IDENTITY = "identity"  # use the value as it is
+    SOFTPLUS = "softplus"  # log(1 + exp(x)): any real number -> a positive number
+    SIGMOID = "sigmoid"  # 1 / (1 + exp(-x)): any real number -> a number between 0 and 1
+
+
 _LINKS = {
-    (Support.REAL, Support.REAL): "identity",
-    (Support.POSITIVE, Support.REAL): "identity",
-    (Support.UNIT, Support.REAL): "identity",
-    (Support.POSITIVE, Support.POSITIVE): "identity",
-    (Support.UNIT, Support.POSITIVE): "identity",
-    (Support.REAL, Support.POSITIVE): "softplus",
-    (Support.UNIT, Support.UNIT): "identity",
-    (Support.REAL, Support.UNIT): "sigmoid",
+    (Support.REAL, Support.REAL): Link.IDENTITY,
+    (Support.POSITIVE, Support.REAL): Link.IDENTITY,
+    (Support.UNIT, Support.REAL): Link.IDENTITY,
+    (Support.POSITIVE, Support.POSITIVE): Link.IDENTITY,
+    (Support.UNIT, Support.POSITIVE): Link.IDENTITY,
+    (Support.REAL, Support.POSITIVE): Link.SOFTPLUS,
+    (Support.UNIT, Support.UNIT): Link.IDENTITY,
+    (Support.REAL, Support.UNIT): Link.SIGMOID,
 }
 
 
-def link_for(src: Support, tgt: Support) -> str | None:
+def link_for(src: Support, tgt: Support) -> Link | None:
     """Return the link that turns a `src` value into a legal `tgt` parameter, or None."""
     return _LINKS.get((src, tgt))
 
@@ -94,7 +115,7 @@ class GrammarConfig:
     Ranges are inclusive (low, high) pairs.
     """
 
-    latent_dists: tuple[str, ...] = ("Normal", "HalfNormal", "Beta", "Gamma", "Exponential")
+    latent_dists: tuple[str, ...] = (Dist.NORMAL, Dist.HALF_NORMAL, Dist.BETA, Dist.GAMMA, Dist.EXPONENTIAL)
     obs_dists: tuple[str, ...] = tuple(SUPPORT)  # all seven
     n_globals: tuple[int, int] = (1, 4)
     n_plates: tuple[int, int] = (1, 2)
@@ -116,7 +137,7 @@ class Ref:
     """A parameter value taken from another variable, passed through a link."""
 
     name: str  # name of the latent it points to
-    link: str  # "identity", "softplus" or "sigmoid"
+    link: str  # a Link name: "identity", "softplus" or "sigmoid"
 
     def to_json(self) -> dict:
         """Return this reference in the saved form, {"ref": ..., "link": ...}."""
@@ -503,7 +524,7 @@ def _check_node(node: Node, earlier: dict[str, Node], cfg: GrammarConfig) -> lis
                 problems.append(f"{where}: a {source.dist} value cannot feed a {needed} parameter")
             elif value.link != link_for(SUPPORT[source.dist], needed):
                 expected = link_for(SUPPORT[source.dist], needed)
-                problems.append(f"{where}: link is {value.link!r}, expected {expected!r}")
+                problems.append(f"{where}: link is '{value.link}', expected '{expected}'")
         elif isinstance(value, bool) or not isinstance(value, (int, float)):
             problems.append(f"{where}: expected a number or a reference, got {value!r}")
         elif (needed in (Support.POSITIVE, Support.UNIT) and value <= 0) or (needed is Support.UNIT and value >= 1):
