@@ -5,50 +5,13 @@ import random
 import jax
 import numpy as np
 import pytest
+from examples import brief_example, link_example
 from numpyro import handlers
 
 from programs.compile import DISTS, LINKS, compile_program, forward_sample
-from programs.grammar import (
-    Dist,
-    GrammarConfig,
-    Link,
-    Node,
-    Plate,
-    Program,
-    Ref,
-    n_tokens,
-    sample_program,
-    shape_hash,
-    validate,
-)
+from programs.grammar import Dist, GrammarConfig, Link, n_tokens, sample_program, validate
 
 # %% Compiler
-
-
-def brief_example():
-    """The brief's example: mu and sigma are global, theta and y sit in a plate of 12."""
-    nodes = [
-        Node("mu", "latent", "Normal", {"loc": 0.0, "scale": 1.0}, None),
-        Node("sigma", "latent", "HalfNormal", {"scale": 1.0}, None),
-        Node("theta", "latent", "Normal", {"loc": Ref("mu", "identity", 0.0), "scale": Ref("sigma", "identity", 0.1)}, "p1"),
-        Node("y", "observed", "Normal", {"loc": Ref("theta", "identity", 0.0), "scale": 0.5}, "p1"),
-    ]
-    program = Program(nodes, [Plate("p1", 12)], id="prog_000123")
-    program.shape_hash = shape_hash(program)
-    return program
-
-
-def link_example():
-    """A softplus link with floor 1.0, an identity link with floor 0.1 and a sigmoid link with floor 0.0."""
-    nodes = [
-        Node("g", "latent", "Normal", {"loc": 0.0, "scale": 1.0}, None),
-        Node("z", "latent", "Gamma", {"concentration": Ref("g", "softplus", 1.0), "rate": 2.0}, "p1"),
-        Node("count", "observed", "Poisson", {"rate": Ref("z", "identity", 0.1)}, "p1"),
-        Node("flag", "observed", "Bernoulli", {"probs": Ref("g", "sigmoid", 0.0)}, "p1"),
-    ]
-    program = Program(nodes, [Plate("p1", 5)], id="links")
-    program.shape_hash = shape_hash(program)
-    return program
 
 
 def run_once(program, fixed=None, data=None):

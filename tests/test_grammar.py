@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from examples import brief_example
 
 from programs.grammar import (
     FLOORS,
@@ -504,34 +505,6 @@ def test_hash_ignores_floors():
 
 
 # %% Validation
-
-# The example program of the experiment brief (section 3.2), as it would be saved.
-BRIEF_EXAMPLE = """
-{
-  "id": "prog_000123",
-  "nodes": [
-    {"name": "mu", "kind": "latent", "dist": "Normal",
-     "params": {"loc": 0.0, "scale": 1.0}, "plate": null},
-    {"name": "sigma", "kind": "latent", "dist": "HalfNormal",
-     "params": {"scale": 1.0}, "plate": null},
-    {"name": "theta", "kind": "latent", "dist": "Normal",
-     "params": {"loc": {"ref": "mu", "link": "identity", "floor": 0.0},
-                "scale": {"ref": "sigma", "link": "identity", "floor": 0.1}},
-     "plate": "p1"},
-    {"name": "y", "kind": "observed", "dist": "Normal",
-     "params": {"loc": {"ref": "theta", "link": "identity", "floor": 0.0}, "scale": 0.5}, "plate": "p1"}
-  ],
-  "plates": [{"name": "p1", "size": 12, "parent": null}]
-}
-"""
-
-
-def brief_example():
-    """Load the brief's example and store its shape hash, which makes it a valid program."""
-    program = Program.from_json(json.loads(BRIEF_EXAMPLE))
-    program.shape_hash = shape_hash(program)
-    return program
-
 
 def test_brief_example_is_valid():
     assert validate(brief_example(), GrammarConfig()) == []
